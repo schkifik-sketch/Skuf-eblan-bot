@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: tg-business-userbot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: TG_SESSION
+        sync: false
+      - key: NOTEFY_BASE_URL
+        value: https://ai.notefy.ru/v1
+      - key: NOTEFY_API_KEY
+        sync: false
+      - key: NOTEFY_MODEL
+        value: uncensored-gemma-4
