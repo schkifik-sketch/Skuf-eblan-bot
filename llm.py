@@ -4,10 +4,17 @@ import time
 from typing import Any
 from openai import OpenAI
 
+
+def _clean(value: str | None, default: str = "") -> str:
+    """Убирает пробелы, переносы строк и случайные кавычки по краям."""
+    raw = (value if value is not None else default)
+    return raw.strip().strip('"').strip("'").replace("\r", "").replace("\n", "").strip()
+
+
 MODEL_PRESETS: dict[str, tuple[str, str]] = {
-    "gemma": ("notefy", os.getenv("PRESET_GEMMA_MODEL", "uncensored-gemma-4")),
-    "opus": ("notefy", os.getenv("PRESET_OPUS_MODEL", "claude-opus-5-5")),
-    "gpt": ("notefy", os.getenv("PRESET_GPT_MODEL", "gpt-6-3-astra")),
+    "gemma": ("notefy", _clean(os.getenv("PRESET_GEMMA_MODEL"), "uncensored-gemma-4")),
+    "opus": ("notefy", _clean(os.getenv("PRESET_OPUS_MODEL"), "claude-opus-5-5")),
+    "gpt": ("notefy", _clean(os.getenv("PRESET_GPT_MODEL"), "gpt-6-3-astra")),
 }
 
 
@@ -17,26 +24,34 @@ class LLMRouter:
     def __init__(self) -> None:
         providers_raw = os.getenv("LLM_PROVIDERS_JSON", "").strip()
         if providers_raw:
-            self.providers: dict[str, dict[str, str]] = json.loads(providers_raw)
+            parsed: dict[str, dict[str, str]] = json.loads(providers_raw)
+            self.providers: dict[str, dict[str, str]] = {
+                name.strip(): {
+                    "base_url": _clean(cfg.get("base_url")),
+                    "api_key": _clean(cfg.get("api_key")),
+                    "default_model": _clean(cfg.get("default_model")),
+                }
+                for name, cfg in parsed.items()
+            }
         else:
             self.providers = {
                 "notefy": {
-                    "base_url": os.getenv("NOTEFY_BASE_URL", "https://ai.notefy.ru/v1"),
-                    "api_key": os.getenv("NOTEFY_API_KEY", ""),
-                    "default_model": os.getenv("NOTEFY_MODEL", "uncensored-gemma-4"),
+                    "base_url": _clean(os.getenv("NOTEFY_BASE_URL"), "https://ai.notefy.ru/v1"),
+                    "api_key": _clean(os.getenv("NOTEFY_API_KEY")),
+                    "default_model": _clean(os.getenv("NOTEFY_MODEL"), "uncensored-gemma-4"),
                 }
             }
             if os.getenv("OPENAI_API_KEY"):
                 self.providers["openai"] = {
-                    "base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                    "api_key": os.environ["OPENAI_API_KEY"],
-                    "default_model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                    "base_url": _clean(os.getenv("OPENAI_BASE_URL"), "https://api.openai.com/v1"),
+                    "api_key": _clean(os.environ["OPENAI_API_KEY"]),
+                    "default_model": _clean(os.getenv("OPENAI_MODEL"), "gpt-4o-mini"),
                 }
             if os.getenv("OPENROUTER_API_KEY"):
                 self.providers["openrouter"] = {
-                    "base_url": os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-                    "api_key": os.environ["OPENROUTER_API_KEY"],
-                    "default_model": os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini"),
+                    "base_url": _clean(os.getenv("OPENROUTER_BASE_URL"), "https://openrouter.ai/api/v1"),
+                    "api_key": _clean(os.environ["OPENROUTER_API_KEY"]),
+                    "default_model": _clean(os.getenv("OPENROUTER_MODEL"), "openai/gpt-4o-mini"),
                 }
 
         self._clients: dict[str, OpenAI] = {}
@@ -56,11 +71,14 @@ class LLMRouter:
                 f"Неизвестный провайдер: '{provider}'. Доступны: {', '.join(self.list_providers())}"
             )
         cfg = self.providers[provider]
-        api_key = cfg.get("api_key", "")
+        base_url = _clean(cfg.get("base_url"))
+        api_key = _clean(cfg.get("api_key"))
+        if not base_url:
+            raise ValueError(f"Для провайдера '{provider}' не задан base_url в переменных окружения.")
         if not api_key:
             raise ValueError(f"Для провайдера '{provider}' не задан API-ключ в переменных окружения.")
         if provider not in self._clients:
-            self._clients[provider] = OpenAI(base_url=cfg["base_url"], api_key=api_key)
+            self._clients[provider] = OpenAI(base_url=base_url, api_key=api_key)
         return self._clients[provider]
 
     def chat(
@@ -72,7 +90,7 @@ class LLMRouter:
         user_text: str,
     ) -> str:
         cfg = self.providers[provider]
-        use_model = model or cfg.get("default_model", "uncensored-gemma-4")
+        use_model = _clean(model) or _clean(cfg.get("default_model"), "uncensored-gemma-4")
         client = self._client(provider)
 
         messages: list[dict[str, Any]] = []
@@ -89,7 +107,7 @@ class LLMRouter:
         start = time.monotonic()
         try:
             cfg = self.providers[provider]
-            use_model = model or cfg.get("default_model", "uncensored-gemma-4")
+            use_model = _clean(model) or _clean(cfg.get("default_model"), "uncensored-gemma-4")
             client = self._client(provider)
             resp = client.chat.completions.create(
                 model=use_model,
@@ -105,13 +123,13 @@ class LLMRouter:
 
     def transcribe_audio(self, file_path: str, provider: str | None = None) -> str:
         """Расшифровка голосовых сообщений через Whisper-совместимый эндпоинт."""
-        stt_provider = provider or os.getenv("STT_PROVIDER", "openai")
+        stt_provider = _clean(provider) or _clean(os.getenv("STT_PROVIDER"), "openai")
         if stt_provider not in self.providers:
             raise RuntimeError(
                 f"STT-провайдер '{stt_provider}' не настроен. Добавьте его в LLM_PROVIDERS_JSON или OPENAI_API_KEY."
             )
         client = self._client(stt_provider)
-        stt_model = os.getenv("STT_MODEL", "whisper-1")
+        stt_model = _clean(os.getenv("STT_MODEL"), "whisper-1")
         with open(file_path, "rb") as audio_file:
             res = client.audio.transcriptions.create(model=stt_model, file=audio_file)
         return (getattr(res, "text", "") or "").strip()
