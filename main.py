@@ -595,8 +595,13 @@ async def main() -> None:
     runner = await start_health_server()
     try:
         await client.start()
-        me = await ensure_session_owner_trusted()
-        log.info("Юзербот запущен как @%s (id=%s)", me.username, me.id)
+        await ensure_session_owner_trusted()
+        me = await client.get_me()
+        log.info(
+            "Юзербот запущен как @%s (id=%s)",
+            me.username or "(без юзернейма)",
+            me.id,
+        )
         asyncio.create_task(keep_alive_loop())
         await client.run_until_disconnected()
     finally:
