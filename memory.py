@@ -16,6 +16,8 @@ class MemoryStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # WAL: надёжнее при обращении из нескольких потоков/задач
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._init_db()
 
     def _init_db(self) -> None:
@@ -134,4 +136,3 @@ class MemoryStore:
         with self._lock:
             self._conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             self._conn.commit()
-

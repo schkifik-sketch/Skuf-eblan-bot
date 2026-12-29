@@ -2,14 +2,20 @@ services:
   - type: web
     name: tg-business-userbot
     runtime: python
+    plan: free
+    healthCheckPath: /health
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12"
       - key: TG_API_ID
         sync: false
       - key: TG_API_HASH
         sync: false
       - key: TG_SESSION
+        sync: false
+      - key: BOT_ACCESS_PASSWORD
         sync: false
       - key: NOTEFY_BASE_URL
         value: https://ai.notefy.ru/v1
@@ -17,3 +23,9 @@ services:
         sync: false
       - key: NOTEFY_MODEL
         value: uncensored-gemma-4
+      - key: STT_PROVIDER
+        value: notefy
+      - key: AWAY_MINUTES
+        value: "15"
+      # RENDER_EXTERNAL_URL Render подставляет сам — keep-alive работает
+      # без внешнего крона/пингера.

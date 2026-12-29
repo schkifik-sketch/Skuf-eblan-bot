@@ -1,8 +1,12 @@
 import json
+import logging
 import os
 import time
 from typing import Any
+
 from openai import OpenAI
+
+log = logging.getLogger("llm")
 
 
 def _clean(value: str | None, default: str = "") -> str:
@@ -10,6 +14,8 @@ def _clean(value: str | None, default: str = "") -> str:
     raw = (value if value is not None else default)
     return raw.strip().strip('"').strip("'").replace("\r", "").replace("\n", "").strip()
 
+
+REQUEST_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "120"))
 
 MODEL_PRESETS: dict[str, tuple[str, str]] = {
     "gemma": ("notefy", _clean(os.getenv("PRESET_GEMMA_MODEL"), "uncensored-gemma-4")),
@@ -54,10 +60,18 @@ class LLMRouter:
                     "default_model": _clean(os.getenv("OPENROUTER_MODEL"), "openai/gpt-4o-mini"),
                 }
 
+        # Провайдеры без ключа не блокируют запуск, но явно помечаются:
+        # иначе "нейронка не запускается" без единой подсказки в логах.
+        for name, cfg in self.providers.items():
+            if not cfg["api_key"]:
+                log.warning(
+                    "Провайдер '%s' без API-ключа — чат через него падёт с ошибкой.", name
+                )
+
         self._clients: dict[str, OpenAI] = {}
 
     def list_providers(self) -> list[str]:
-        return list(self.providers.keys())
+        return [p for p in self.providers if self.providers[p]["api_key"]]
 
     def list_presets(self) -> dict[str, tuple[str, str]]:
         return dict(MODEL_PRESETS)
@@ -78,7 +92,12 @@ class LLMRouter:
         if not api_key:
             raise ValueError(f"Для провайдера '{provider}' не задан API-ключ в переменных окружения.")
         if provider not in self._clients:
-            self._clients[provider] = OpenAI(base_url=base_url, api_key=api_key)
+            self._clients[provider] = OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=REQUEST_TIMEOUT,
+                max_retries=1,
+            )
         return self._clients[provider]
 
     def chat(
@@ -89,6 +108,10 @@ class LLMRouter:
         history: list[dict[str, str]],
         user_text: str,
     ) -> str:
+        if provider not in self.providers:
+            raise ValueError(
+                f"Неизвестный провайдер: '{provider}'. Доступны: {', '.join(self.list_providers())}"
+            )
         cfg = self.providers[provider]
         use_model = _clean(model) or _clean(cfg.get("default_model"), "uncensored-gemma-4")
         client = self._client(provider)
@@ -99,6 +122,7 @@ class LLMRouter:
         messages.extend(history)
         messages.append({"role": "user", "content": user_text})
 
+        log.info("LLM запрос: provider=%s model=%s msgs=%s", provider, use_model, len(messages))
         resp = client.chat.completions.create(model=use_model, messages=messages)
         return (resp.choices[0].message.content or "").strip()
 
@@ -122,15 +146,22 @@ class LLMRouter:
             return False, elapsed_ms, str(exc)
 
     def transcribe_audio(self, file_path: str, provider: str | None = None) -> str:
-        """Расшифровка голосовых сообщений через Whisper-совместимый эндпоинт."""
-        stt_provider = _clean(provider) or _clean(os.getenv("STT_PROVIDER"), "openai")
-        if stt_provider not in self.providers:
+        """Расшифровка голосовых через Whisper-совместимый эндпоинт.
+        По умолчанию — тот же провайдер, что для чата (а не 'openai',
+        которого может не быть)."""
+        stt_provider = (
+            _clean(provider)
+            or _clean(os.getenv("STT_PROVIDER"))
+            or ("notefy" if "notefy" in self.providers else "")
+        )
+        if not stt_provider or stt_provider not in self.providers:
+            available = ", ".join(self.list_providers()) or "нет"
             raise RuntimeError(
-                f"STT-провайдер '{stt_provider}' не настроен. Добавьте его в LLM_PROVIDERS_JSON или OPENAI_API_KEY."
+                f"STT-провайдер '{stt_provider or '(не задан)'}' не настроен. "
+                f"Задайте STT_PROVIDER или ключ провайдера. Доступны: {available}"
             )
         client = self._client(stt_provider)
         stt_model = _clean(os.getenv("STT_MODEL"), "whisper-1")
         with open(file_path, "rb") as audio_file:
             res = client.audio.transcriptions.create(model=stt_model, file=audio_file)
         return (getattr(res, "text", "") or "").strip()
-

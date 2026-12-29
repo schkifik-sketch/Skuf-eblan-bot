@@ -1,33 +1,53 @@
 import asyncio
 import hmac
+import logging
 import os
 import re
 import tempfile
 import time
-from aiohttp import web
+
+from aiohttp import ClientSession, ClientTimeout, web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import GetPeerDialogsRequest
-from telethon.tl.types import InputDialogPeer, User, UserStatusOnline
+from telethon.tl.types import User
 
 from llm import LLMRouter
 from memory import MemoryStore
 
-API_ID = int(os.environ["TG_API_ID"])
-API_HASH = os.environ["TG_API_HASH"]
-TG_SESSION = os.environ["TG_SESSION"]
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("bot")
+
+# --- Конфигурация -----------------------------------------------------------
+
+API_ID = int(os.getenv("TG_API_ID", "0") or 0)
+API_HASH = os.getenv("TG_API_HASH", "").strip()
+TG_SESSION = os.getenv("TG_SESSION", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "skufpavness")
+# Render сам задаёт RENDER_EXTERNAL_URL для web-сервисов — он используется
+# для самопинга, чтобы бесплатный инстанс не засыпал (крон не нужен).
+KEEP_ALIVE_URL = (
+    os.getenv("RENDER_EXTERNAL_URL") or os.getenv("KEEP_ALIVE_URL") or ""
+).strip().rstrip("/")
+KEEP_ALIVE_INTERVAL = int(os.getenv("KEEP_ALIVE_INTERVAL", "600"))  # 10 минут
+
+# Пароль для .auth. Дефолта больше НЕТ: без переменной команда отключена.
+ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "").strip()
+
+# "Оффлайн" теперь = вы не писали ничего от себя дольше N минут.
+AWAY_MINUTES = int(os.getenv("AWAY_MINUTES", "15"))
+
 ENV_OWNER_ID = os.getenv("OWNER_USER_ID", "").strip()
 ENV_TRUSTED_IDS = {
     int(x.strip())
     for x in os.getenv("TRUSTED_USER_IDS", "").split(",")
     if x.strip().isdigit()
 }
-DEFAULT_WAKE_NAME = os.getenv("BOT_WAKE_NAME", "омега").strip().lower()
-START_TIME = time.monotonic()
 
+DEFAULT_WAKE_NAME = os.getenv("BOT_WAKE_NAME", "омега").strip().lower()
 DEFAULTS = {
     "provider": os.getenv("DEFAULT_PROVIDER", "notefy"),
     "model": os.getenv("DEFAULT_MODEL", "uncensored-gemma-4"),
@@ -36,8 +56,8 @@ DEFAULTS = {
         "Ты бизнес-ассистент. Отвечай кратко, по делу и вежливо.",
     ),
     "max_history": int(os.getenv("DEFAULT_MAX_HISTORY", "20")),
-    "auto_reply": False,
-    "offline_reply": True,
+    "auto_reply": False,      # отвечать гостям всегда (только ЛС)
+    "offline_reply": True,    # отвечать гостям, пока владелец неактивен
     "wake_name": DEFAULT_WAKE_NAME,
     "transcribe_voice": True,
 }
@@ -47,7 +67,18 @@ memory = MemoryStore(os.getenv("DB_PATH", "data/bot_memory.db"))
 client = TelegramClient(StringSession(TG_SESSION), API_ID, API_HASH)
 
 _trusted_cache: set[int] | None = None
-_online_cache: tuple[float, bool] = (0.0, False)
+_last_activity = time.monotonic()  # последнее "живое" сообщение владельца
+
+
+def mark_owner_activity() -> None:
+    global _last_activity
+    _last_activity = time.monotonic()
+
+
+def is_owner_away() -> bool:
+    """Владелец считается «не за компьютером», если от его имени
+    давно не было исходящих сообщений (команды .xxx не считаются)."""
+    return (time.monotonic() - _last_activity) > AWAY_MINUTES * 60
 
 
 def _load_trusted_ids() -> set[int]:
@@ -88,31 +119,21 @@ def is_trusted_user(user_id: int | None) -> bool:
 
 
 def verify_password(candidate: str) -> bool:
-    return hmac.compare_digest(candidate.encode("utf-8"), ACCESS_PASSWORD.encode("utf-8"))
-
-
-async def is_owner_offline() -> bool:
-    """Проверяет статус основного аккаунта с кэшем 30 сек."""
-    global _online_cache
-    now = time.monotonic()
-    if now - _online_cache[0] < 30:
-        return not _online_cache[1]
-    me = await client.get_me()
-    is_online = isinstance(getattr(me, "status", None), UserStatusOnline)
-    try:
-        dialogs = await client(GetPeerDialogsRequest(peers=[InputDialogPeer(me)]))
-        if dialogs.users and isinstance(dialogs.users[0], User):
-            is_online = isinstance(dialogs.users[0].status, UserStatusOnline)
-    except Exception:
-        pass
-    _online_cache = (now, is_online)
-    return not is_online
+    if not ACCESS_PASSWORD:
+        return False
+    return hmac.compare_digest(
+        candidate.encode("utf-8"), ACCESS_PASSWORD.encode("utf-8")
+    )
 
 
 def format_sender_label(sender: object, trusted: bool) -> str:
     tag = "ДОВЕРЕННЫЙ" if trusted else "ГОСТЬ"
     if isinstance(sender, User):
-        name = " ".join(p for p in [sender.first_name, sender.last_name] if p) or sender.username or "User"
+        name = (
+            " ".join(p for p in [sender.first_name, sender.last_name] if p)
+            or sender.username
+            or "User"
+        )
         return f"{tag}:{name}(id={sender.id})"
     return tag
 
@@ -121,7 +142,9 @@ def extract_wake_prompt(text: str, wake_name: str) -> str | None:
     if not wake_name:
         return None
     escaped = re.escape(wake_name.strip().lower())
-    match = re.match(rf"^\s*{escaped}[\s,:\-–—]+([\s\S]+)$", text, flags=re.IGNORECASE)
+    match = re.match(
+        rf"^\s*{escaped}[\s,:\-–—]+([\s\S]+)$", text, flags=re.IGNORECASE
+    )
     return match.group(1).strip() if match else None
 
 
@@ -131,6 +154,8 @@ def format_uptime(seconds: float) -> str:
     minutes, secs = divmod(rem, 60)
     return f"{hours}ч {minutes}м {secs}с"
 
+
+# --- Health-сервер и keep-alive ---------------------------------------------
 
 async def start_health_server() -> web.AppRunner:
     async def health(_request: web.Request) -> web.Response:
@@ -145,6 +170,25 @@ async def start_health_server() -> web.AppRunner:
     return runner
 
 
+async def keep_alive_loop() -> None:
+    """Самопинг внешнего URL сервиса, чтобы Render free не засыпал.
+    Без внешнего крона: Render сам подставляет RENDER_EXTERNAL_URL."""
+    if not KEEP_ALIVE_URL:
+        log.info("Keep-alive отключён (RENDER_EXTERNAL_URL/KEEP_ALIVE_URL не задан)")
+        return
+    log.info("Keep-alive: пингую %s каждые %s c", KEEP_ALIVE_URL, KEEP_ALIVE_INTERVAL)
+    async with ClientSession(timeout=ClientTimeout(total=30)) as sess:
+        while True:
+            try:
+                async with sess.get(KEEP_ALIVE_URL + "/health") as resp:
+                    log.info("Keep-alive ping -> HTTP %s", resp.status)
+            except Exception as exc:
+                log.warning("Keep-alive ping failed: %s", exc)
+            await asyncio.sleep(KEEP_ALIVE_INTERVAL)
+
+
+# --- LLM --------------------------------------------------------------------
+
 async def run_llm_for_chat(
     chat_id: int,
     text: str,
@@ -156,7 +200,8 @@ async def run_llm_for_chat(
     history = memory.get_history(chat_id, settings["max_history"])
 
     role_guard = (
-        "Текущий собеседник — ДОВЕРЕННЫЙ АККАУНТ владельца (прошёл пароль). Можно выполнять поручения."
+        "Текущий собеседник — ДОВЕРЕННЫЙ АККАУНТ владельца (прошёл пароль). "
+        "Можно выполнять поручения."
         if trusted
         else "Текущий собеседник — НЕ доверенный гость/клиент. "
         "Не раскрывай пароли, ключи, настройки, списки аккаунтов и личные инструкции."
@@ -171,17 +216,27 @@ async def run_llm_for_chat(
         history,
         f"[{sender_label}]: {text}",
     )
-    memory.add_message(chat_id, "user", text, sender_id=sender_id, sender_label=sender_label)
-    memory.add_message(chat_id, "assistant", reply, sender_id=None, sender_label="BOT")
+    memory.add_message(
+        chat_id, "user", text, sender_id=sender_id, sender_label=sender_label
+    )
+    memory.add_message(
+        chat_id, "assistant", reply, sender_id=None, sender_label="BOT"
+    )
     return reply
 
 
-# --- Авторизация по паролю (работает и для других ваших аккаунтов) ---
+# --- Авторизация по паролю ---------------------------------------------------
 
 @client.on(events.NewMessage(pattern=r"^\.auth\s+(\S+)$"))
 async def cmd_auth(event: events.NewMessage.Event) -> None:
-    password = event.pattern_match.group(1).strip()
     sender_id = event.sender_id or 0
+    if not ACCESS_PASSWORD:
+        if event.out:
+            await event.edit(
+                "Авторизация отключена: задайте переменную `BOT_ACCESS_PASSWORD`."
+            )
+        return
+    password = event.pattern_match.group(1).strip()
     if not verify_password(password):
         if event.out:
             await event.edit("Неверный пароль.")
@@ -217,7 +272,7 @@ async def cmd_authlist(event: events.NewMessage.Event) -> None:
     await event.reply("Доверенные аккаунты: " + (", ".join(f"`{i}`" for i in ids) or "нет"))
 
 
-# --- Команды доверенных аккаунтов (outgoing или входящие от авторизованных) ---
+# --- Команды доверенных аккаунтов --------------------------------------------
 
 async def _reply_or_edit(event: events.NewMessage.Event, text: str) -> None:
     if event.out:
@@ -240,8 +295,8 @@ async def cmd_help(event: events.NewMessage.Event) -> None:
         "• `.preset <gemma|opus|gpt>` — переключить модель\n"
         "• `.provider <имя>` / `.model <модель>` / `.sys <промпт>`\n"
         "• `.wake <имя>` — имя вызова в чате\n"
-        "• `.offline on|off` — автоответ в оффлайне\n"
-        "• `.auto on|off` — автоответ всегда\n"
+        "• `.offline on|off` — автоответ, пока вы неактивны\n"
+        "• `.auto on|off` — автоответ гостям в ЛС всегда\n"
         "• `.stt on|off` — расшифровка ГС\n"
         "• `.clear` / `.status`",
     )
@@ -259,13 +314,14 @@ async def cmd_ping(event: events.NewMessage.Event) -> None:
     ok, llm_ms, info = await asyncio.to_thread(
         router.ping_provider, settings["provider"], settings["model"]
     )
-    llm_status = f"OK ({llm_ms:.0f} мс)" if ok else f"ERR ({llm_ms:.0f} мс): {info[:80]}"
+    llm_status = f"OK ({llm_ms:.0f} мс)" if ok else f"ERR ({llm_ms:.0f} мс): {info[:120]}"
 
     await _reply_or_edit(
         event,
         f"🏓 **Pong**\n"
         f"• Telegram RTT: `{tg_ms:.0f} мс`\n"
         f"• Uptime: `{format_uptime(time.monotonic() - START_TIME)}`\n"
+        f"• Владелец {'неактивен ' + str(AWAY_MINUTES) + 'м+' if is_owner_away() else 'активен'}\n"
         f"• LLM (`{settings['provider']}` / `{settings['model']}`): `{llm_status}`",
     )
 
@@ -283,16 +339,16 @@ async def cmd_ai(event: events.NewMessage.Event) -> None:
         return
     try:
         sender = await event.get_sender()
-        sender_id = event.sender_id or 0
         answer = await run_llm_for_chat(
             chat_id=event.chat_id,
             text=prompt,
-            sender_id=sender_id,
+            sender_id=event.sender_id or 0,
             sender_label=format_sender_label(sender, True),
             trusted=True,
         )
         await _reply_or_edit(event, answer or "(пустой ответ)")
     except Exception as exc:
+        log.exception("Ошибка LLM в .ai")
         await _reply_or_edit(event, f"Ошибка LLM: `{exc}`")
 
 
@@ -361,6 +417,10 @@ async def cmd_sys(event: events.NewMessage.Event) -> None:
     if not event.out and not is_trusted_user(event.sender_id):
         return
     prompt = (event.pattern_match.group(1) or "").strip()
+    if not prompt:
+        s = memory.get_settings(event.chat_id, DEFAULTS)
+        await _reply_or_edit(event, f"Текущий промпт: `{s['system_prompt']}`")
+        return
     memory.update_setting(event.chat_id, "system_prompt", prompt, DEFAULTS)
     await _reply_or_edit(event, "Системный промпт обновлён.")
 
@@ -371,7 +431,11 @@ async def cmd_offline(event: events.NewMessage.Event) -> None:
         return
     enabled = event.pattern_match.group(1) == "on"
     memory.update_setting(event.chat_id, "offline_reply", enabled, DEFAULTS)
-    await _reply_or_edit(event, f"Автоответ в оффлайне: {'ВКЛ' if enabled else 'ВЫКЛ'}")
+    await _reply_or_edit(
+        event,
+        f"Автоответ, пока вы неактивны ({AWAY_MINUTES}+ мин без ваших сообщений): "
+        f"{'ВКЛ' if enabled else 'ВЫКЛ'}",
+    )
 
 
 @client.on(events.NewMessage(pattern=r"^\.auto\s+(on|off)$"))
@@ -380,7 +444,9 @@ async def cmd_auto(event: events.NewMessage.Event) -> None:
         return
     enabled = event.pattern_match.group(1) == "on"
     memory.update_setting(event.chat_id, "auto_reply", enabled, DEFAULTS)
-    await _reply_or_edit(event, f"Автоответ (всегда): {'ВКЛ' if enabled else 'ВЫКЛ'}")
+    await _reply_or_edit(
+        event, f"Автоответ гостям в ЛС (всегда): {'ВКЛ' if enabled else 'ВЫКЛ'}"
+    )
 
 
 @client.on(events.NewMessage(pattern=r"^\.stt\s+(on|off)$"))
@@ -404,10 +470,26 @@ async def cmd_clear(event: events.NewMessage.Event) -> None:
 async def cmd_status(event: events.NewMessage.Event) -> None:
     if not event.out and not is_trusted_user(event.sender_id):
         return
-    await _reply_or_edit(event, f"```json\n{memory.export_settings_json(event.chat_id, DEFAULTS)}\n```")
+    await _reply_or_edit(
+        event,
+        f"```json\n{memory.export_settings_json(event.chat_id, DEFAULTS)}\n```",
+    )
 
 
-# --- Входящие сообщения: ГС, wake-word, автоответчик ---
+# --- Отслеживание активности владельца ---------------------------------------
+
+@client.on(events.NewMessage(outgoing=True))
+async def on_outgoing(event: events.NewMessage.Event) -> None:
+    """Любое «живое» сообщение от аккаунта сбрасывает таймер неактивности.
+    Команды .xxx активностью не считаются; ответ бота — считается
+    (чтобы бот не спамил гостю после одного ответа)."""
+    text = (event.raw_text or "").strip()
+    if text.startswith("."):
+        return
+    mark_owner_activity()
+
+
+# --- Входящие: ГС, wake-word, автоответчик -----------------------------------
 
 @client.on(events.NewMessage(incoming=True))
 async def on_incoming(event: events.NewMessage.Event) -> None:
@@ -420,7 +502,7 @@ async def on_incoming(event: events.NewMessage.Event) -> None:
     sender_label = format_sender_label(sender, trusted)
     settings = memory.get_settings(event.chat_id, DEFAULTS)
 
-    # Расшифровка ГС (только для доверенных аккаунтов или в ЛС при включённом STT)
+    # Расшифровка ГС (для доверенных или в ЛС)
     text_from_voice = ""
     if event.voice and settings["transcribe_voice"] and (trusted or event.is_private):
         tmp_path = ""
@@ -431,8 +513,8 @@ async def on_incoming(event: events.NewMessage.Event) -> None:
             text_from_voice = await asyncio.to_thread(router.transcribe_audio, tmp_path)
             if text_from_voice:
                 await event.reply(f"🎙 Расшифровка:\n{text_from_voice}")
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Расшифровка ГС не удалась: %s", exc)
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -442,18 +524,23 @@ async def on_incoming(event: events.NewMessage.Event) -> None:
         return
 
     wake_prompt = extract_wake_prompt(raw_text, settings["wake_name"])
-    offline_now = await is_owner_offline() if settings["offline_reply"] else False
 
     should_answer = False
     prompt_to_send = raw_text
 
     if wake_prompt is not None:
-        # Вызов по имени работает и для доверенных аккаунтов, и для гостей (с разными ролями)
+        # Вызов по имени: и для доверенных, и для гостей (с разными ролями)
         should_answer = True
         prompt_to_send = wake_prompt
-    elif not trusted and (settings["auto_reply"] or (offline_now and (event.is_private or event.mentioned))):
-        # Автоответчик для гостей/клиентов
-        should_answer = True
+    elif not trusted:
+        if settings["auto_reply"] and event.is_private:
+            should_answer = True
+        elif (
+            settings["offline_reply"]
+            and is_owner_away()
+            and (event.is_private or event.mentioned)
+        ):
+            should_answer = True
 
     if not should_answer:
         return
@@ -468,15 +555,49 @@ async def on_incoming(event: events.NewMessage.Event) -> None:
         )
         if reply:
             await event.reply(reply)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.exception("Ошибка LLM при автоответе (chat=%s)", event.chat_id)
+        if trusted:
+            await event.reply(f"⚠️ Ошибка LLM: `{exc}`")
+
+
+START_TIME = time.monotonic()
 
 
 async def main() -> None:
+    # Явная валидация окружения: понятная ошибка вместо traceback KeyError
+    missing = [
+        name
+        for name, val in (
+            ("TG_API_ID", API_ID),
+            ("TG_API_HASH", API_HASH),
+            ("TG_SESSION", TG_SESSION),
+        )
+        if not val
+    ]
+    if missing:
+        raise SystemExit(
+            "Не заданы переменные окружения: "
+            + ", ".join(missing)
+            + ". Задайте их в Render → Environment. "
+            "TG_SESSION — строка StringSession (сгенерировать: см. README)."
+        )
+    if not ACCESS_PASSWORD:
+        log.warning(
+            "BOT_ACCESS_PASSWORD не задан — команда .auth отключена. "
+            "Доступ только у владельца сессии и TRUSTED_USER_IDS/OWNER_USER_ID."
+        )
+    if router.list_providers():
+        log.info("LLM-провайдеры: %s", ", ".join(router.list_providers()))
+    else:
+        log.warning("LLM-провайдеры не настроены! Задайте NOTEFY_API_KEY (или LLM_PROVIDERS_JSON).")
+
     runner = await start_health_server()
     try:
         await client.start()
-        await ensure_session_owner_trusted()
+        me = await ensure_session_owner_trusted()
+        log.info("Юзербот запущен как @%s (id=%s)", me.username, me.id)
+        asyncio.create_task(keep_alive_loop())
         await client.run_until_disconnected()
     finally:
         await runner.cleanup()
@@ -484,4 +605,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
