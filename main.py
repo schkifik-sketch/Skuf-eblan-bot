@@ -49,8 +49,8 @@ ENV_TRUSTED_IDS = {
 
 DEFAULT_WAKE_NAME = os.getenv("BOT_WAKE_NAME", "омега").strip().lower()
 DEFAULTS = {
-    "provider": os.getenv("DEFAULT_PROVIDER", "notefy"),
-    "model": os.getenv("DEFAULT_MODEL", "uncensored-gemma-4"),
+    "provider": os.getenv("DEFAULT_PROVIDER", "gemini"),
+    "model": os.getenv("DEFAULT_MODEL", "gemini-2.5-flash"),
     "system_prompt": os.getenv(
         "DEFAULT_SYSTEM_PROMPT",
         "Ты бизнес-ассистент. Отвечай кратко, по делу и вежливо.",
@@ -590,7 +590,9 @@ async def main() -> None:
     if router.list_providers():
         log.info("LLM-провайдеры: %s", ", ".join(router.list_providers()))
     else:
-        log.warning("LLM-провайдеры не настроены! Задайте NOTEFY_API_KEY (или LLM_PROVIDERS_JSON).")
+        log.warning(
+            "LLM-провайдеры не настроены! Задайте GEMINI_API_KEY (или LLM_PROVIDERS_JSON)."
+        )
 
     runner = await start_health_server()
     try:
